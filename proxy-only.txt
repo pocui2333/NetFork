@@ -1,0 +1,2 @@
+# SSH 代理名单，每行一个目标，可使用 * 通配。
+# 此文件由 NetFork 的 SSH ProxyCommand 读取。
