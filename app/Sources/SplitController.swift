@@ -17,7 +17,11 @@ final class SplitController {
         }
         monitor.onUpdate = { [weak self] in self?.refreshConfiguration() }
         monitor.onNetworkChange = { [weak self] in
-            self?.perform(.reroute, message: "网络已变化，正在刷新路由…", allowPrompt: false)
+            self?.perform(.reroute, message: "正在更新变化的路由…", allowPrompt: false, reportFeedback: false) { result in
+                if case .failure(let error) = result {
+                    self?.monitor.reportRepairFailure(error)
+                }
+            }
         }
         refreshConfiguration()
         monitor.start()
@@ -89,11 +93,8 @@ final class SplitController {
             return
         }
         let url = URL(fileURLWithPath: ProxySettings.configPath(in: directory))
-        let apply = model.splitActive && (settings.dnsPort != proxySettings.dnsPort ||
-            (settings.restartMode == .app && settings != proxySettings))
-        updateFile(at: url, data: ProxySettings.serialize(settings), apply: apply,
-                   quiesceProxy: apply && settings.restartMode == .app,
-                   proxyOverride: settings) { result in
+        let apply = model.splitActive && settings.dnsPort != proxySettings.dnsPort
+        updateFile(at: url, data: ProxySettings.serialize(settings), apply: apply) { result in
             if case .success = result {
                 self.proxySettings = settings
                 self.monitor.proxySettings = settings
@@ -116,7 +117,7 @@ final class SplitController {
     }
 
     private func updateFile(at url: URL, data: Data, apply: Bool,
-                            quiesceProxy: Bool = false, proxyOverride: ProxySettings? = nil,
+                            quiesceProxy: Bool = false,
                             completion: @escaping (Result<Void, Error>) -> Void) {
         guard !model.isBusy else {
             completion(.failure(HelperError(message: "分流操作正在进行")))
@@ -131,7 +132,7 @@ final class SplitController {
                 return
             }
             perform(.reroute, message: "正在应用路由变更…", reportFeedback: false,
-                    quiesceProxy: quiesceProxy, proxyOverride: proxyOverride) { result in
+                    quiesceProxy: quiesceProxy) { result in
                 switch result {
                 case .success:
                     completion(.success(()))
@@ -150,11 +151,11 @@ final class SplitController {
     }
 
     func perform(_ action: HelperAction, message: String, allowPrompt: Bool = true, reportFeedback: Bool = true,
-                 quiesceProxy: Bool = false, proxyOverride: ProxySettings? = nil,
+                 quiesceProxy: Bool = false,
                  completion: ((Result<String, HelperError>) -> Void)? = nil) {
         guard !model.isBusy else { return }
         let priorState = model.state
-        let activeProxySettings = proxyOverride ?? proxySettings
+        let activeProxySettings = proxySettings
         model.state = .busy(message)
         model.inlineFeedback = nil
         monitor.invalidate()
@@ -180,36 +181,17 @@ final class SplitController {
                     self.monitor.refresh()
                 }
 
-                if quiesceProxy {
-                    if case .success = result {
-                        self.model.state = .busy("正在重启代理…")
+                guard quiesceProxy else { finish(result); return }
+                // 用户明确选择重启时，即使路由更新失败也不能把已关闭的客户端留在退出状态。
+                self.model.state = .busy("正在重启代理…")
+                self.onUpdate?()
+                ProxyManager.launch(activeProxySettings) { launch in
+                    finish(result)
+                    if case .failure(let error) = launch, reportFeedback {
+                        self.feedback(error.message, failed: true)
                         self.onUpdate?()
-                        ProxyManager.launch(activeProxySettings) { launchResult in
-                            switch launchResult {
-                            case .success:
-                                DispatchQueue.global(qos: .userInitiated).async {
-                                    let refreshed = self.helper.status()
-                                    DispatchQueue.main.async {
-                                        self.model.state = priorState
-                                        if case .success(let freshStatus) = refreshed {
-                                            self.monitor.accept(freshStatus)
-                                        } else if case .success(let output) = result, let status = HelperStatus(output) {
-                                            self.monitor.accept(status)
-                                        }
-                                        completion?(result)
-                                        self.refreshConfiguration()
-                                        self.monitor.refresh()
-                                    }
-                                }
-                            case .failure(let launchError):
-                                if reportFeedback { self.feedback(launchError.message, failed: true) }
-                                finish(result)
-                            }
-                        }
-                        return
                     }
                 }
-                finish(result)
             }
         }
 

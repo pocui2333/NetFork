@@ -52,13 +52,16 @@ struct MenuPopoverView: View {
         case .busy(let msg): return msg
         case .active:
             return "默认 \(model.primaryPort.shortLabel) · 代理 \(model.proxyPort.shortLabel)"
-        case .routeWarning:
-            return "部分路由与当前策略不一致"
+        case .routeWarning(let reason), .waiting(let reason):
+            return reason
         case .idle: return "分流未开启"
         }
     }
 
     private func roleTag(for port: NetworkPort) -> (text: String?, warning: Bool) {
+        let ip = port == .wifi ? model.wifiIp : model.usbIp
+        if ip.hasPrefix("169.254.") { return ("等待分配 IP", false) }
+        if case .waiting = model.state { return (nil, false) }
         let isIpEmpty = (port == .wifi) ? model.wifiIp.isEmpty : model.usbIp.isEmpty
         if isIpEmpty { return (nil, false) }
         if !model.splitActive {
@@ -107,7 +110,7 @@ struct MenuPopoverView: View {
                             }
                             Text(statusSubtitle)
                                 .font(.system(size: 11))
-                                .foregroundColor(model.state == .routeWarning ? .orange : .secondary)
+                                .foregroundColor(model.state.isWarning ? .orange : .secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -341,7 +344,7 @@ struct MenuPopoverView: View {
         switch model.state {
         case .active: color = Color(red: 0.16, green: 0.76, blue: 0.54)
         case .routeWarning: color = .orange
-        case .busy: color = Color(red: 0.22, green: 0.68, blue: 0.96)
+        case .busy, .waiting: color = Color(red: 0.22, green: 0.68, blue: 0.96)
         case .idle: color = Color.secondary.opacity(0.45)
         }
         return Circle()
@@ -350,7 +353,7 @@ struct MenuPopoverView: View {
     }
 
     private func routeCountBadge(count: Int, active: Bool) -> some View {
-        let suffix = active ? " · 生效" : " · 备用"
+        let suffix = active && model.splitActive ? " · 生效" : " · 备用"
         return Text("\(count) 项\(suffix)")
             .font(.system(size: 11))
             .foregroundColor(active ? .primary : .secondary)

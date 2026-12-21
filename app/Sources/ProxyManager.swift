@@ -28,18 +28,7 @@ enum ProxyManager {
     }
 
     static func isProxyRunning(_ settings: ProxySettings) -> Bool {
-        if !settings.proxyBundleId.isEmpty,
-           !NSRunningApplication.runningApplications(withBundleIdentifier: settings.proxyBundleId).isEmpty {
-            return true
-        }
-        if let appURL = resolvedAppURL(for: settings) {
-            let standardized = appURL.standardizedFileURL.path
-            if NSWorkspace.shared.runningApplications.contains(where: {
-                $0.bundleURL?.standardizedFileURL.path == standardized
-            }) {
-                return true
-            }
-        }
+        // MonoCloud 窗口存在时，代理仍可能处于 OFF。
         return isPortOpen(host: settings.socksHost, port: settings.socksPort, timeoutMs: 250)
     }
 

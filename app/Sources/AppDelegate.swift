@@ -70,7 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.appearsDisabled = false
             return
         }
-        let image = Self.drawMenuBarForkIcon(warning: state == .routeWarning)
+        let image = Self.drawMenuBarForkIcon(warning: state.isWarning)
         statusItem.button?.image = image
         statusItem.button?.appearsDisabled = state == .idle
     }

@@ -115,9 +115,29 @@ enum NetworkProbe {
 
     static func gateway(for iface: String) -> String {
         let result = Shell.exec("/usr/sbin/ipconfig", ["getoption", iface, "router"])
-        guard result.status == 0, let value = result.output.split(whereSeparator: \.isWhitespace).first,
-              IPv4Network.address(String(value)) != nil else { return "" }
-        return String(value)
+        if result.status == 0, let value = result.output.split(whereSeparator: \.isWhitespace).first,
+           IPv4Network.address(String(value)) != nil { return String(value) }
+        // 静态配置没有 DHCP 选项，回退逻辑与助手保持一致。
+        let table = Shell.exec("/usr/sbin/netstat", ["-rnW", "-f", "inet"])
+        for line in table.output.split(separator: "\n") {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            if fields.count >= 4, fields[0] == "default", fields[3] == iface,
+               IPv4Network.address(String(fields[1])) != nil { return String(fields[1]) }
+        }
+        return ""
+    }
+
+    static func gatewayUnresolved(_ gateway: String, on iface: String) -> Bool {
+        let result = Shell.exec("/usr/sbin/arp", ["-an", "-i", iface], timeout: 2)
+        return result.status == 0 && hasIncompleteEntry(result.output, gateway: gateway, on: iface)
+    }
+
+    static func hasIncompleteEntry(_ table: String, gateway: String, on iface: String) -> Bool {
+        table.split(separator: "\n").contains { row in
+            let fields = row.split(whereSeparator: \.isWhitespace)
+            return fields.count >= 6 && fields[1] == "(\(gateway))" &&
+                fields[3] == "(incomplete)" && fields[5] == iface
+        }
     }
 
     // 与特权助手使用相同的网段重叠规则。

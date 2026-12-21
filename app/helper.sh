@@ -426,6 +426,8 @@ ensure_usb_ready() {
   USB_IP="$(interface_ipv4 "$iface")"
   USB_GW="$(interface_gateway "$iface")"
   if ! usable_link "$USB_IP" "$USB_GW"; then
+    # 原生网卡由 macOS 管理，切网期间不要重置 DHCP 或阻塞等待租约。
+    [ "$iface" = "$TETHER_IFACE" ] || return 1
     dhcp="$(wait_for_dhcp "$iface")" || return 1
     USB_IP="${dhcp%%|*}"
     USB_GW="${dhcp#*|}"
@@ -554,36 +556,53 @@ route_command() {
   fi
 }
 
+# 先构造目标集合，域名解析期间保留旧路由。普通路由按目标去重，
+# 接口限定路由还需区分网卡。先加入的代理节点优先。
 add_destination() {
-  local kind="$1" target="$2" gateway="$3" iface="$4" scope record table existing
-  # 同时覆盖普通连接和绑定接口的连接，区分相同网关。
+  local kind="$1" target="$2" gateway="$3" iface="$4" scope key
   for scope in global scoped; do
-    record="$kind|$target|$gateway|$iface|$scope"
-    for existing in ${ADDED_ROUTES[@]+"${ADDED_ROUTES[@]}"}; do
-      if [[ "$existing" == "$kind|$target|"*"|$scope" ]] &&
-         { [ "$scope" = global ] || [[ "$existing" == *"|$iface|$scope" ]]; }; then
-        # 代理节点规则优先于重叠的出口名单。
-        break
-      fi
-    done
-    if [ -n "${existing:-}" ] && [[ "$existing" == "$kind|$target|"*"|$scope" ]] &&
-       { [ "$scope" = global ] || [[ "$existing" == *"|$iface|$scope" ]]; }; then
+    key="$kind|$target|$scope"
+    if [ "$scope" = scoped ]; then key="$key|$iface"; fi
+    if [[ "${ROUTE_KEYS:-}" == *$'\n'"$key"$'\n'* ]]; then continue; fi
+    ROUTE_KEYS+=$'\n'"$key"$'\n'
+    DESIRED_ROUTES+=("$kind|$target|$gateway|$iface|$scope")
+  done
+}
+
+reconcile_routes() {
+  local previous="$1" table inventory desired record kind target gateway iface scope
+  desired="$(printf '%s\n' ${DESIRED_ROUTES[@]+"${DESIRED_ROUTES[@]}"})"
+  remove_previous_routes "$previous" "$desired"
+  table="$(routing_table)"
+  inventory="$(route_inventory "$table")"
+  for record in ${DESIRED_ROUTES[@]+"${DESIRED_ROUTES[@]}"}; do
+    # 必须同时存在于上次已提交的状态和内核表，避免接管其他程序的路由。
+    if [[ $'\n'$previous$'\n' == *$'\n'"route=$record"$'\n'* &&
+          $'\n'$inventory$'\n' == *$'\n'"$record"$'\n'* ]]; then
       continue
     fi
+    IFS='|' read -r kind target gateway iface scope <<< "$record"
     route_command add "$kind" "$target" "$gateway" "$iface" "$scope" ||
       fail "无法添加路由 $target ($iface, $scope)"
     ADDED_ROUTES+=("$record")
     printf '%s\n' "$record" >> "$PENDING_FILE" || fail "无法记录新增路由"
-    table="$(routing_table)"
-    owned_route "$kind" "$target" "$gateway" "$iface" "$scope" "$table" ||
-      fail "无法确认路由 $target 绑定到 $iface ($scope)"
+  done
+  table="$(routing_table)"
+  inventory="$(route_inventory "$table")"
+  for record in ${DESIRED_ROUTES[@]+"${DESIRED_ROUTES[@]}"}; do
+    [[ $'\n'$inventory$'\n' == *$'\n'"$record"$'\n'* ]] ||
+      fail "路由验证失败，网络可能已变化：$record"
   done
 }
 
 remove_previous_routes() {
-  local snapshot="$1" kind target gateway iface scope table actual
+  local snapshot="$1" desired="${2:-}" kind target gateway iface scope table actual inventory record
   table="$(routing_table)"
+  inventory="$(route_inventory "$table")"
   while IFS='|' read -r kind target gateway iface scope; do
+    record="$kind|$target|$gateway|$iface|$scope"
+    if [[ $'\n'$desired$'\n' == *$'\n'"$record"$'\n'* &&
+          $'\n'$inventory$'\n' == *$'\n'"$record"$'\n'* ]]; then continue; fi
     if actual="$(recorded_interface "$kind" "$target" "$gateway" "$iface" "$scope" "$table")"; then
       route_command delete "$kind" "$target" "$gateway" "$actual" "$scope" ||
         fail "无法移除路由 $target ($actual, $scope)"
@@ -929,10 +948,8 @@ cmd_apply() {
   managed="$(state_value managed_default "$previous")"
   if [ "$action" = start ]; then baseline="$(default_route "$table")"; fi
 
-  ROUTES_TOUCHED=1
-  remove_previous_routes "$previous"
-  apply_default "$primary_gw|$primary_if"
-  if (( DEFAULT_CHANGED )); then managed="$DEFAULT_AFTER"; fi
+  DESIRED_ROUTES=()
+  ROUTE_KEYS=""
 
   if [ "$primary" != "$proxy" ]; then
     while IFS= read -r target; do
@@ -977,6 +994,23 @@ cmd_apply() {
     resolve_routes "$list_gw" "$list_if" "$dns_mode" "${domains[@]}"
   fi
 
+  # 解析期间又发生切网时放弃过期样本，不提交混用两个网关的状态。
+  [ "$(interface_gateway "$primary_if")" = "$primary_gw" ] &&
+    usable_link "$(interface_ipv4 "$primary_if")" "$primary_gw" ||
+    fail "默认网络正在切换，等待地址稳定"
+  if (( ! proxy_link_down )) && [ "$proxy_if" != "$primary_if" ]; then
+    [ "$(interface_gateway "$proxy_if")" = "$proxy_gw" ] &&
+      usable_link "$(interface_ipv4 "$proxy_if")" "$proxy_gw" ||
+      fail "代理网络正在切换，等待地址稳定"
+  elif (( proxy_link_down )) && [ -n "$proxy_if" ] &&
+       usable_link "$(interface_ipv4 "$proxy_if")" "$(interface_gateway "$proxy_if")"; then
+    fail "代理网络已恢复，等待重新确认"
+  fi
+  ROUTES_TOUCHED=1
+  apply_default "$primary_gw|$primary_if"
+  if (( DEFAULT_CHANGED )); then managed="$DEFAULT_AFTER"; fi
+  reconcile_routes "$previous"
+
   if [ "$primary" != "$proxy" ]; then
     if (( proxy_link_down )); then
       cached_csv="$(state_value node_pf_targets "$previous")"
@@ -1013,7 +1047,7 @@ cmd_apply() {
       "dns_port=$PROXY_DNS_PORT" "dns_mode=$dns_mode" "proxy_link_down=$proxy_link_down" \
       "first_node_ip=$first_node_ip" "pf_mode=$pf_mode" "pf_guard_interface=$pf_guard_if" \
       "node_pf_targets=$pf_targets_csv" "unresolved_domains=$UNRESOLVED"
-    for target in ${ADDED_ROUTES[@]+"${ADDED_ROUTES[@]}"}; do printf 'route=%s\n' "$target"; done
+    for target in ${DESIRED_ROUTES[@]+"${DESIRED_ROUTES[@]}"}; do printf 'route=%s\n' "$target"; done
   } > "$RUN_DIR/lock/state"
   trap '' INT TERM HUP
   mv -f "$RUN_DIR/lock/state" "$STATE_FILE"
@@ -1085,7 +1119,7 @@ cmd_status() {
   if [ -n "$first_node_ip" ]; then
     node="$(awk -v ip="$first_node_ip" '$1==ip && $3 ~ /H/ && $3 !~ /I/ {print $4; exit}' <<< "$table")"
   fi
-  printf 'version=2\n'
+  printf 'version=2\ndefault_gateway=%s\n' "${current%|*}"
   if [ -n "$snapshot" ] && [ "$(state_value owner "$snapshot")" = "$TARGET_UID" ]; then
     expected_default="$(state_value primary_interface "$snapshot")"
     expected_node="$(state_value proxy_interface "$snapshot")"

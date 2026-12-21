@@ -1,14 +1,14 @@
 import Foundation
 
 enum ProxyRestartMode: String, CaseIterable, Identifiable {
-    case app
     case none
+    case app
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .app: return "自动重启代理应用"
-        case .none: return "不自动重启（仅监测端口）"
+        case .none: return "保持运行（推荐）"
         }
     }
 }
@@ -33,7 +33,7 @@ enum ProxyPreset: String, CaseIterable, Identifiable {
         switch self {
         case .monocloud:
             return ProxySettings(
-                restartMode: .app,
+                restartMode: .none,
                 proxyAppPath: "/Applications/MonoProxyMac.app",
                 proxyBundleId: "com.MonoCloud.MonoProxyMac",
                 proxyName: "MonoProxyMac",
@@ -80,7 +80,7 @@ enum ProxyPreset: String, CaseIterable, Identifiable {
 }
 
 struct ProxySettings: Equatable {
-    var restartMode: ProxyRestartMode = .app
+    var restartMode: ProxyRestartMode = .none
     var proxyAppPath: String = "/Applications/MonoProxyMac.app"
     var proxyBundleId: String = "com.MonoCloud.MonoProxyMac"
     var proxyName: String = "MonoProxyMac"
@@ -88,6 +88,11 @@ struct ProxySettings: Equatable {
     var socksPort: Int = 8119
     var dnsPort: Int = 1277
     var logDir: String = "~/Library/Logs/MonoProxy"
+
+    private var isMonoCloud: Bool {
+        proxyBundleId == "com.MonoCloud.MonoProxyMac" ||
+            (proxyAppPath as NSString).lastPathComponent == "MonoProxyMac.app"
+    }
 
     static func configPath(in stateDir: String) -> String {
         URL(fileURLWithPath: stateDir).appendingPathComponent(Config.proxyConfigFileName).path
@@ -114,6 +119,7 @@ struct ProxySettings: Equatable {
 
     static func parse(_ text: String) -> ProxySettings {
         var settings = ProxyPreset.monocloud.defaults
+        var explicitRestart = false
         for rawLine in text.components(separatedBy: .newlines) {
             let clean = rawLine.components(separatedBy: "#")[0]
             let fields = clean.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -122,7 +128,8 @@ struct ProxySettings: Equatable {
             let value = fields[1].trimmingCharacters(in: .whitespaces)
             switch key {
             case "restart_mode":
-                if let mode = ProxyRestartMode(rawValue: value) { settings.restartMode = mode }
+                explicitRestart = value == "explicit"
+                settings.restartMode = explicitRestart ? .app : (ProxyRestartMode(rawValue: value) ?? .none)
             case "proxy_app_path":
                 settings.proxyAppPath = sanitizeSingleLine(value)
             case "proxy_bundle_id":
@@ -141,6 +148,8 @@ struct ProxySettings: Equatable {
                 break
             }
         }
+        // 旧版 MonoCloud 预设自动写入 app，升级后仅保留用户在新版明确选择的重启。
+        if settings.isMonoCloud && !explicitRestart { settings.restartMode = .none }
         return settings
     }
 
@@ -148,9 +157,10 @@ struct ProxySettings: Equatable {
         let host = isValidSocksHost(settings.socksHost) ? settings.socksHost : "127.0.0.1"
         let socks = (1...65535).contains(settings.socksPort) ? settings.socksPort : 8119
         let dns = (0...65535).contains(settings.dnsPort) ? settings.dnsPort : 0
+        let mode = settings.isMonoCloud && settings.restartMode == .app ? "explicit" : settings.restartMode.rawValue
         let lines = [
             "# NetFork 通用代理配置",
-            "restart_mode=\(settings.restartMode.rawValue)",
+            "restart_mode=\(mode)",
             "proxy_app_path=\(sanitizeSingleLine(settings.proxyAppPath))",
             "proxy_bundle_id=\(sanitizeSingleLine(settings.proxyBundleId))",
             "proxy_name=\(sanitizeSingleLine(settings.proxyName))",

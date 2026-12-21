@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class ProxySettingsEditorModel: ObservableObject {
-    @Published var restartMode: ProxyRestartMode = .app
+    @Published var restartMode: ProxyRestartMode = .none
     @Published var proxyAppPath: String = ""
     @Published var proxyBundleId: String = ""
     @Published var proxyName: String = ""
@@ -55,7 +55,7 @@ final class ProxySettingsEditorModel: ObservableObject {
         let bundleId = ProxySettings.sanitizeSingleLine(proxyBundleId)
         let appPath = ProxySettings.sanitizeSingleLine(proxyAppPath)
         if restartMode == .app && bundleId.isEmpty && appPath.isEmpty {
-            return .failure(HelperError(message: "请选择代理应用，或改为「不自动重启」"))
+            return .failure(HelperError(message: "请选择代理应用，或改为「保持运行」"))
         }
         let name = ProxySettings.sanitizeSingleLine(proxyName)
         return .success(ProxySettings(
@@ -143,7 +143,7 @@ struct ProxySettingsWindowView: View {
                 .foregroundColor(.secondary)
 
             VStack(alignment: .leading, spacing: 8) {
-                Picker("切换代理口时", selection: $model.restartMode) {
+                Picker("开启分流或切换代理出口时", selection: $model.restartMode) {
                     ForEach(ProxyRestartMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
@@ -151,6 +151,12 @@ struct ProxySettingsWindowView: View {
                 .pickerStyle(.radioGroup)
                 .font(.system(size: 12))
 
+                Text(model.restartMode == .none
+                     ? "新连接按新路由走，已有连接可能沿用旧出口。"
+                     : "重启可能使 MonoCloud 变为 OFF，需要手动开启。")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if model.restartMode == .app {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {

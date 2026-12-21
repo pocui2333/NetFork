@@ -7,6 +7,7 @@ struct NetForkTests {
         let suites: [(String, () throws -> Void)] = [
             ("RouteRuleList", routeRules),
             ("ProxySettings", proxySettingsTests),
+            ("RouteRecovery", routeRecovery),
             ("ProxyOnlyList", proxyList),
             ("UserConfiguration", configuration),
             ("TrafficMeter", traffic),
@@ -65,6 +66,14 @@ struct NetForkTests {
     }
 
     private static func proxySettingsTests() throws {
+        var mono = ProxyPreset.monocloud.defaults
+        try expect(mono.restartMode == .none, "MonoCloud stays open by default")
+        try expect(ProxySettings.parse("restart_mode=app").restartMode == .none, "legacy MonoCloud default")
+        mono.restartMode = .app
+        for settings in [mono, ProxyPreset.clash.defaults, ProxyPreset.surge.defaults] {
+            let text = String(decoding: ProxySettings.serialize(settings), as: UTF8.self)
+            try expect(ProxySettings.parse(text) == settings, "preserve explicit restart")
+        }
         let parsed = ProxySettings.parse("""
             # comment
             restart_mode = none
@@ -82,6 +91,67 @@ struct NetForkTests {
         try expect(ProxySettings.parse(serialized) == parsed, "proxy settings round trip")
         let invalid = ProxySettings.parse("socks_host=bad host\nsocks_port=99999\ndns_port=-1\n")
         try expect(invalid == ProxyPreset.monocloud.defaults, "invalid proxy values fall back to safe defaults")
+    }
+
+    private static func routeRecovery() throws {
+        func status(_ extra: String = "") -> HelperStatus {
+            HelperStatus("""
+            version=2
+            active=1
+            health=ok
+            primary_port=wifi
+            proxy_port=usb
+            primary_interface=en0
+            primary_gateway=192.168.1.1
+            proxy_interface=en5
+            proxy_gateway=192.168.0.1
+            default_interface=en0
+            default_gateway=192.168.1.1
+            node_interface=en5
+            \(extra)
+            """)!
+        }
+        let wifi = RouteLink(interface: "en0", ip: "192.168.1.10", gateway: "192.168.1.1")
+        let usb = RouteLink(interface: "en5", ip: "192.168.0.10", gateway: "192.168.0.1")
+        let missing = RouteLink(interface: "en5", ip: "", gateway: "")
+        func sample(_ primary: RouteLink, _ secondary: RouteLink) -> NetworkObservation {
+            NetworkObservation(wifi: primary, usb: secondary, tetherDeviceAvailable: false)
+        }
+        var recovery = RouteRecovery()
+        let normal = sample(wifi, usb)
+        let renewed = RouteLink(interface: "en0", ip: "192.168.1.11", gateway: wifi.gateway)
+        try expect(recovery.observe(status(), normal, now: 0) == .ready, "stable")
+        try expect(recovery.observe(status(), sample(renewed, usb), now: 2) == .ready, "DHCP renewal")
+        let transient = sample(RouteLink(interface: "en0", ip: "169.254.1.5", gateway: wifi.gateway), usb)
+        let changed = sample(RouteLink(interface: "en0", ip: "192.168.2.10", gateway: "192.168.2.1"), usb)
+        func waiting(_ action: RouteRecovery.Action) -> Bool { if case .waiting = action { return true }; return false }
+        func warning(_ action: RouteRecovery.Action) -> Bool { if case .warning = action { return true }; return false }
+        try expect(waiting(recovery.observe(status(), transient, now: 3)), "no warning during DHCP")
+        try expect(warning(recovery.observe(status(), transient, now: 12)), "no repair with invalid lease")
+        try expect(waiting(recovery.observe(status(), changed, now: 13)), "confirm new gateway")
+        try expect(recovery.observe(status(), changed, now: 15) == .repair, "gateway changed")
+        try expect(warning(recovery.observe(status(), changed, now: 16)), "cooldown")
+        try expect(recovery.observe(status(), changed, now: 30) == .repair, "retry")
+        try expect(warning(recovery.observe(status(), changed, now: 45)), "increasing backoff")
+        try expect(recovery.observe(status(), normal, now: 46) == .ready, "recovered")
+        try expect(waiting(recovery.observe(status(), sample(wifi, missing), now: 47)), "USB transient")
+        try expect(recovery.observe(status(), sample(wifi, missing), now: 49) == .repair, "USB protection")
+        let down = status("proxy_link_down=1")
+        _ = recovery.observe(down, sample(wifi, missing), now: 50)
+        try expect(warning(recovery.observe(down, sample(wifi, missing), now: 60)), "no redundant protection")
+        try expect(waiting(recovery.observe(down, normal, now: 61)), "confirm USB")
+        try expect(recovery.observe(down, normal, now: 63) == .repair, "USB back")
+        for issue in ["routes_missing=1", "default_gateway=192.168.1.8", "node_interface=en0"] {
+            recovery = RouteRecovery()
+            try expect(waiting(recovery.observe(status(issue), normal, now: 0)), "pending " + issue)
+            try expect(recovery.observe(status(issue), normal, now: 3) == .repair, "repair " + issue)
+        }
+        let dns = status("dns_port=1277\nproxy_dns_ready=0")
+        _ = recovery.observe(dns, normal, now: 4)
+        try expect(warning(recovery.observe(dns, normal, now: 15)), "no route reset on DNS outage")
+        let arp = "? (192.168.0.1) at (incomplete) on en5 ifscope [ethernet]"
+        try expect(NetworkProbe.hasIncompleteEntry(arp, gateway: usb.gateway, on: "en5"), "USB gateway unreachable")
+        try expect(!NetworkProbe.hasIncompleteEntry(arp, gateway: usb.gateway, on: "en0"), "independent interfaces")
     }
 
     private static func proxyList() throws {
@@ -121,7 +191,7 @@ struct NetForkTests {
         let unchanged = try RouteRuleList.loadEntries(for: .usb, in: directory.path)
         try expect(unchanged == migrated, "migration preserves an existing destination")
         let initializedNodes = try RouteRuleList.loadEntries(for: .node, in: directory.path)
-        try expect(initializedNodes == RouteRuleList.defaultNodeEntries, "initializes default node list")
+        try expect(initializedNodes.isEmpty, "public builds must start without preset proxy nodes")
         let initializedProxy = try ProxySettings.load(in: directory.path)
         try expect(initializedProxy == ProxyPreset.monocloud.defaults, "initializes default proxy.conf")
 

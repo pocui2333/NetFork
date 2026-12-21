@@ -4,6 +4,12 @@ struct HelperStatus {
     let active: Bool
     let health: String
     let routesMissing: Bool
+    let defaultGateway: String
+    let wifiGateway: String
+    let usbGateway: String
+    let proxyDown: Bool
+    let dnsUnavailable: Bool
+    let unresolved: Int
     let policy: RoutingPolicy?
     let wifiInterface: String
     let usbInterface: String
@@ -23,6 +29,12 @@ struct HelperStatus {
         guard fields["version"] == "2", let state = fields["active"], state == "0" || state == "1" else { return nil }
         active = state == "1"
         health = fields["health"] ?? "warning"
+        defaultGateway = fields["default_gateway"] ?? ""
+        wifiGateway = fields["wifi_gateway"] ?? ""
+        usbGateway = fields["usb_gateway"] ?? ""
+        proxyDown = fields["proxy_link_down"] == "1"
+        dnsUnavailable = (Int(fields["dns_port"] ?? "") ?? 0) > 0 && fields["proxy_dns_ready"] == "0"
+        unresolved = Int(fields["unresolved_domains"] ?? "") ?? 0
         routesMissing = fields["routes_missing"] == "1"
         if let primary = NetworkPort(rawValue: fields["primary_port"] ?? ""),
            let proxy = NetworkPort(rawValue: fields["proxy_port"] ?? "") {

@@ -17,7 +17,13 @@ enum SplitState: Equatable {
     case idle
     case busy(String)
     case active
-    case routeWarning
+    case waiting(String)
+    case routeWarning(String)
+
+    var isWarning: Bool {
+        if case .routeWarning = self { return true }
+        return false
+    }
 }
 
 enum RouteListTarget: String, Hashable {

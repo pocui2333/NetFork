@@ -81,7 +81,7 @@ struct ProxyOnlyWindowView: View {
             Circle()
                 .fill(model.proxyRunning ? Color.green : Color.orange)
                 .frame(width: 7, height: 7)
-            Text(model.proxyRunning ? "代理运行中" : "代理未运行")
+            Text(model.proxyRunning ? "代理端口可用" : "代理端口未响应")
                 .font(.system(size: 11, weight: .medium))
         }
         .padding(.horizontal, 8)

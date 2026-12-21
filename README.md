@@ -35,7 +35,11 @@ cd NetFork
 
 USB 一栏显示 en5 等系统网卡且已有 IP 时，随身 Wi-Fi 直接使用系统驱动。安卓驱动日志会保留历史记录。只有检测到 RNDIS 设备且没有可用的原生接口时，NetFork 才启动 TetherKit。
 
-分流开启期间，NetFork 在网卡或网关变化、路由缺失时尝试重新应用策略。网络稳定后，同一状态的自动重试间隔至少 30 秒。助手通过系统运行目录记录未完成的路由操作，恢复时核对目标、网关、作用域和静态路由标记。遇到无法确认归属的冲突路由时保留原路由并报错。
+切换 Wi-Fi 时，NetFork 会合并网络通知，等待有效的默认网关，并在至少间隔 2 秒的两次采样中确认变化。仅续租 DHCP 且路由完整时不重新分流。网关、网卡或路由发生变化时，助手保留仍然匹配的路由，只更新差异。同一问题持续时，重试间隔依次为 15、30、60、120 秒，之后维持 120 秒。
+
+自动修复和刷新路由都不会退出代理。MonoCloud 默认保持运行，旧版预设的自动重启选项升级后也会关闭。如确实需要，可在设置里重新选择自动重启，仅在手动开启分流或更换代理出口时生效。新连接按更新后的路由建立，已有长连接可能需要等到重连才会切换。
+
+助手通过系统运行目录记录未完成的路由操作，恢复时核对目标、网关、作用域和静态路由标记。遇到无法确认归属的冲突路由时保留原路由并报错。
 
 点击「刷新路由」重新应用当前策略。退出应用时，NetFork 停止分流。原网关可用时恢复原默认路由。
 
@@ -46,6 +50,8 @@ USB 一栏显示 en5 等系统网卡且已有 IP 时，随身 Wi-Fi 直接使用
 | 代理节点名单 | 默认出口与代理出口不同 | 节点走代理出口，防火墙阻止节点流量从默认出口发出 |
 
 路由名单支持 IPv4 地址、CIDR 网段和域名。每份名单最多 256 条规则，其中域名最多 64 个。名单不接受网关、本机地址或直连网段。域名规则作用于解析出的 IPv4 地址。
+
+如果切换 Wi-Fi 后代理可用、直连却提示域名解析超时，可用 `scutil --dns` 查看当前 DNS 服务器，再用 `route -n get <DNS服务器的IPv4地址>` 检查实际出口。若 Wi-Fi 提供的 DNS 被旧名单误当成代理节点并导向 USB，先备份名单，确认该地址不承担代理服务后再移除对应规则并刷新路由。公开版默认代理节点名单为空，升级时会保留已有名单。
 
 策略、名单和流量记录保存在 `~/Library/Application Support/NetFork/`。首次运行时，NetFork 从旧版 MonoSplit 目录导入已有配置。
 
@@ -78,7 +84,7 @@ bash tests/test_shell.sh
 mkdir -p build/module-cache
 swiftc -module-cache-path build/module-cache -o build/run_swift_tests \
   tests/run_swift_tests.swift \
-  app/Sources/{Config,Models,HostTarget,ProxySettings,RouteRuleList,ProxyOnlyList,NetworkProbe,DailyTraffic,LogEntry}.swift
+  app/Sources/{Config,Models,HostTarget,ProxySettings,RouteRuleList,ProxyOnlyList,NetworkProbe,DailyTraffic,LogEntry,HelperClient,RouteRecovery}.swift
 ./build/run_swift_tests
 ./build.sh
 ```

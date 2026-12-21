@@ -150,6 +150,26 @@ echo 'PASS delayed native USB and Android driver detection'
 )
 echo 'PASS global route drift and scoped route isolation'
 
+# 公开版未设置节点时，不能将默认接口误报为代理出口。
+(
+  TARGET_UID=501
+  read_state() {
+    printf '%s\n' owner=501 primary_port=wifi proxy_port=usb primary_interface=en0 \
+      primary_gateway=192.168.1.1 proxy_interface=en5 proxy_gateway=192.168.0.1 \
+      wifi_interface=en0 usb_interface=en5 dns_port=0 unresolved_domains=0 \
+      proxy_link_down=0 first_node_ip=
+  }
+  routing_table() { echo 'default 192.168.1.1 UGScg en0'; }
+  interface_ipv4() { if [ "$1" = en0 ]; then echo 192.168.1.2; else echo 192.168.0.2; fi; }
+  interface_gateway() { if [ "$1" = en0 ]; then echo 192.168.1.1; else echo 192.168.0.1; fi; }
+  dns_online() { return 1; }
+  report="$(cmd_status)"
+  expect_equal "$(state_value health "$report")" ok
+  expect_equal "$(state_value default_gateway "$report")" 192.168.1.1
+  expect_equal "$(state_value node_interface "$report")" en5
+)
+echo 'PASS empty node list does not trigger route repair'
+
 # 使用隔离的运行目录，以普通用户身份测试锁竞争。
 mkdir -p "$scratch/runtime/lock"
 printf '%s\n' 999999999 > "$scratch/runtime/lock/pid"
@@ -157,6 +177,52 @@ printf '%s\n' "203.0.113.4" > "$scratch/runtime/lock/dns.0"
 sed 's@^readonly RUN_DIR=.*@readonly RUN_DIR="$MOCK_RUNTIME"@' "$ROOT/app/helper.sh" > "$scratch/helper-lock.sh"
 export MOCK_RUNTIME="$scratch/runtime"
 export MOCK_HELPER="$scratch/helper-lock.sh"
+# 在内存中模拟内核路由表，确保不触碰真实系统。
+/bin/bash <<'CASE'
+source "$MOCK_HELPER"
+interface_ipv4() { echo 169.254.1.2; }
+interface_gateway() { echo ""; }
+wait_for_dhcp() { touch "$MOCK_RUNTIME/dhcp-reset"; return 1; }
+if ensure_usb_ready en5; then exit 1; fi
+[ ! -f "$MOCK_RUNTIME/dhcp-reset" ]
+DEFAULT_CHANGED=0 global="" scoped="" operations=""
+routing_table() { printf '%s\n' "$global" "$scoped"; }
+route_command() {
+  local flags=UGHS2 row
+  if [ "$6" = scoped ]; then flags=UGHSI2; fi
+  row="$3 $4 $flags $5"
+  if [ "$1" = delete ]; then row=""; fi
+  if [ "$6" = scoped ]; then scoped="$row"; else global="$row"; fi
+  operations+=" $1-$6"
+}
+reset_plan() {
+  ROUTE_KEYS="" DESIRED_ROUTES=() ADDED_ROUTES=() REMOVED_ROUTES=() operations=""
+  add_destination host 203.0.113.8 "$1" en5
+  add_destination host 203.0.113.8 "$1" en5
+  [ "${#DESIRED_ROUTES[@]}" -eq 2 ]
+}
+reset_plan 192.168.0.1
+previous="$(printf 'route=%s\n' "${DESIRED_ROUTES[@]}")"
+global='203.0.113.8 192.168.0.1 UGHS2 en5'
+scoped='203.0.113.8 192.168.0.1 UGHSI2 en5'
+original="$(routing_table)"
+reconcile_routes "$previous"
+[ -z "$operations" ]
+scoped=""
+reconcile_routes "$previous"
+[ "$operations" = " add-scoped" ]
+[ "$(routing_table)" = "$original" ]
+rollback_routes
+[ "$operations" = " add-scoped delete-scoped" ]
+scoped='203.0.113.8 192.168.0.1 UGHSI2 en5'
+reset_plan 192.168.0.2
+reconcile_routes "$previous"
+[ "$operations" = " delete-global delete-scoped add-global add-scoped" ]
+rollback_routes
+[ "$(routing_table)" = "$original" ]
+rm -f "$PENDING_FILE"
+CASE
+echo 'PASS incremental routing and native DHCP'
 (
   /bin/bash -c '
     source "$MOCK_HELPER"
@@ -335,4 +401,4 @@ printf '%s\n' 'socks_host=bad host' 'socks_port=99999' > "$HOME/Library/Applicat
 expect_equal "$("$ROOT/ssh-proxy-cmd.sh" GITHUB.COM. 22)" $'<-X>\n<5>\n<-x>\n<127.0.0.1:8119>\n<GITHUB.COM.>\n<22>'
 echo 'PASS netguard custom SOCKS proxy.conf and validation'
 
-echo 'Shell tests passed (13 suites).'
+echo 'Shell tests passed (15 suites).'
