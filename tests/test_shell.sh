@@ -63,6 +63,7 @@ expect_equal "$(service_for_interface "$services" en1)" ''
   start_tether() { fail "native USB unexpectedly started TetherKit"; }
   ensure_usb_ready en5
   expect_equal "$USB_IF|$USB_IP|$USB_GW" 'en5|192.168.0.5|192.168.0.1'
+  networksetup() { :; }
   start_tether() { return 1; }
   expect_failure ensure_usb_ready ''
   interface_ipv4() { :; }
@@ -117,6 +118,38 @@ echo 'PASS helper interface discovery, USB preparation and DNS'
 )
 echo 'PASS helper route ownership and rollback'
 
+(
+  rndis_none() { echo '没有找到 RNDIS 设备。'; }
+  rndis_device() { echo 'Bus 001 Device 012: 1234:5678'; }
+  expect_failure rndis_available rndis_none
+  expect_success rndis_available rndis_device
+  mock_ports="$ports"
+  networksetup() { printf '%s\n' "$mock_ports"; }
+  ifconfig() { [ "$1" = en5 ]; }
+  interface_ipv4() { echo 192.168.0.102; }
+  interface_gateway() { echo 192.168.0.1; }
+  start_tether() { fail 'should not start RNDIS after USB reappears'; }
+  ensure_usb_ready ''
+  expect_equal "$USB_IF" en5
+)
+echo 'PASS delayed native USB and Android driver detection'
+(
+  stale='203.0.113.8 192.168.0.1 UGHS2 en0'
+  expect_equal "$(recorded_interface host 203.0.113.8 192.168.0.1 en5 global "$stale")" en0
+  expect_failure recorded_interface host 203.0.113.8 192.168.0.1 en5 scoped "${stale/UGHS2/UGHSI2}"
+  expect_failure recorded_interface host 203.0.113.8 192.168.0.1 en5 global "${stale/UGHS2/UGHS}"
+  expect_failure recorded_interface host 203.0.113.8 192.168.0.1 en5 global "${stale/UGHS2/UGH2}"
+  expect_failure recorded_interface host 203.0.113.8 192.168.0.2 en5 global "$stale"
+  expect_failure recorded_interface host 203.0.113.8 192.168.0.1 en5 global "$stale"$'\n'"$stale"
+  routing_table() { echo "$stale"; }
+  route_command() { echo "$*" >> "$scratch/drift"; }
+  REMOVED_ROUTES=()
+  remove_previous_routes "route=host|203.0.113.8|192.168.0.1|en5|global"
+  expect_equal "$(cat "$scratch/drift")" 'delete host 203.0.113.8 192.168.0.1 en0 global'
+  expect_equal "${#REMOVED_ROUTES[@]}" 0
+)
+echo 'PASS global route drift and scoped route isolation'
+
 # 使用隔离的运行目录，以普通用户身份测试锁竞争。
 mkdir -p "$scratch/runtime/lock"
 printf '%s\n' 999999999 > "$scratch/runtime/lock/pid"
@@ -124,6 +157,23 @@ printf '%s\n' "203.0.113.4" > "$scratch/runtime/lock/dns.0"
 sed 's@^readonly RUN_DIR=.*@readonly RUN_DIR="$MOCK_RUNTIME"@' "$ROOT/app/helper.sh" > "$scratch/helper-lock.sh"
 export MOCK_RUNTIME="$scratch/runtime"
 export MOCK_HELPER="$scratch/helper-lock.sh"
+(
+  /bin/bash -c '
+    source "$MOCK_HELPER"
+    route_command() { echo "$*" >> "$MOCK_RUNTIME/commands"; }
+    routing_table() {
+      echo "203.0.113.8 192.168.0.1 UGHS2 en0"
+      echo "203.0.113.9 192.168.0.1 UGHS en0"
+      echo "203.0.113.10 192.168.0.1 UGHS2 en0"
+    }
+    printf "%s\n" "host|203.0.113.8|192.168.0.1|en5|global" "host|203.0.113.9|192.168.0.1|en5|global" > "$PENDING_FILE"
+    recover_pending_routes
+    recover_pending_routes
+    [ ! -e "$PENDING_FILE" ]
+    [ "$(cat "$MOCK_RUNTIME/commands")" = "delete host 203.0.113.8 192.168.0.1 en0 global" ]
+  '
+)
+echo 'PASS pending route recovery, idempotence and unrelated route preservation'
 (
   /bin/bash -c '
     source "$MOCK_HELPER"
@@ -285,4 +335,4 @@ printf '%s\n' 'socks_host=bad host' 'socks_port=99999' > "$HOME/Library/Applicat
 expect_equal "$("$ROOT/ssh-proxy-cmd.sh" GITHUB.COM. 22)" $'<-X>\n<5>\n<-x>\n<127.0.0.1:8119>\n<GITHUB.COM.>\n<22>'
 echo 'PASS netguard custom SOCKS proxy.conf and validation'
 
-echo 'Shell tests passed (10 suites).'
+echo 'Shell tests passed (13 suites).'

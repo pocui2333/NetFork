@@ -59,6 +59,8 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         proxyModel.isBusy = model.isBusy
         proxyModel.proxyRunning = model.proxyRunning
         logModel.canClear = !model.isBusy
+        logModel.nativeUSB = model.usbInterface != Config.tetherInterface && !model.usbIp.isEmpty
+            ? model.usbInterface : ""
     }
 
     func openRoutes(for target: RouteListTarget) {

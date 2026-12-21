@@ -31,6 +31,14 @@ struct LogWindowView: View {
             toolbar
             Divider()
             filterBar
+            if model.source == .tetherkit && !model.nativeUSB.isEmpty {
+                Label("USB 正在使用系统网卡 \(model.nativeUSB)，无需安卓驱动。下方是历史日志。", systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
             Divider()
             if entries.isEmpty {
                 emptyState
@@ -116,7 +124,7 @@ struct LogWindowView: View {
 
             Spacer()
 
-            if problemCount > 0 {
+            if problemCount > 0 && (model.source != .tetherkit || model.nativeUSB.isEmpty) {
                 Label("\(problemCount) 条警告或错误", systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundColor(.orange)

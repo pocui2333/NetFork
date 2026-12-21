@@ -52,7 +52,7 @@ struct HelperError: LocalizedError {
 }
 
 enum LogSource: String, CaseIterable, Identifiable {
-    case tetherkit = "手机驱动日志"
+    case tetherkit = "安卓驱动日志"
     case proxy = "代理日志"
     var id: String { rawValue }
 }
@@ -99,5 +99,6 @@ final class LogViewerModel: ObservableObject {
     @Published var emptyHint: String = "暂无日志"
     @Published var autoRefresh: Bool = true
     @Published var canClear = true
+    @Published var nativeUSB = ""
     @Published var currentFilePath: String = ""
 }

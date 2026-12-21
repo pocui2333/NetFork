@@ -3,6 +3,7 @@ import Cocoa
 struct HelperStatus {
     let active: Bool
     let health: String
+    let routesMissing: Bool
     let policy: RoutingPolicy?
     let wifiInterface: String
     let usbInterface: String
@@ -22,6 +23,7 @@ struct HelperStatus {
         guard fields["version"] == "2", let state = fields["active"], state == "0" || state == "1" else { return nil }
         active = state == "1"
         health = fields["health"] ?? "warning"
+        routesMissing = fields["routes_missing"] == "1"
         if let primary = NetworkPort(rawValue: fields["primary_port"] ?? ""),
            let proxy = NetworkPort(rawValue: fields["proxy_port"] ?? "") {
             policy = RoutingPolicy(primaryPort: primary, proxyPort: proxy)

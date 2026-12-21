@@ -213,10 +213,16 @@ final class StatusMonitor {
             let gatewayChanged = primary.interface != status.primaryInterface || primary.gateway != status.primaryGateway ||
                 proxy.interface != status.proxyInterface || proxy.gateway != status.proxyGateway
             let tetherReappeared = current.tetherDeviceAvailable && previous?.tetherDeviceAvailable != true
+            // 系统可能在地址不变时清掉路由，或在首次刷新后才完成 DHCP。
+            let primaryReady = !primary.ip.isEmpty && !primary.gateway.isEmpty
+            let proxyReady = !proxy.ip.isEmpty && !proxy.gateway.isEmpty
+            let retryNeeded = primaryReady && (status.routesMissing ||
+                current.defaultInterface != status.primaryInterface ||
+                (proxyReady && gatewayChanged))
             let shouldRepair = (linksChanged && (previous != nil || gatewayChanged)) ||
-                defaultChanged || leaseChanged || tetherReappeared
+                defaultChanged || leaseChanged || tetherReappeared || retryNeeded
             guard shouldRepair else { return }
-            if let lastRepair, lastRepair.observation == current, Date().timeIntervalSince(lastRepair.time) < 15 {
+            if let lastRepair, lastRepair.observation == current, Date().timeIntervalSince(lastRepair.time) < 30 {
                 return
             }
             lastRepair = (current, Date())

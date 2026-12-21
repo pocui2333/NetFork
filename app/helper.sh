@@ -9,6 +9,7 @@ umask 022
 readonly RUN_DIR="/var/run/netfork"
 readonly LOG_DIR="/var/log/netfork"
 readonly STATE_FILE="$RUN_DIR/state"
+readonly PENDING_FILE="$RUN_DIR/pending-routes"
 readonly PID_FILE="$RUN_DIR/tetherkit.pid"
 readonly LOG_FILE="$LOG_DIR/tetherkit.log"
 readonly PF_TOKEN_FILE="$RUN_DIR/pf.token"
@@ -210,7 +211,7 @@ prepare_runtime() {
       fail "运行目录 ACL 不安全: $path"
     fi
   done
-  for path in "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$PF_TOKEN_FILE" "$RUN_DIR/lock.guard"; do
+  for path in "$STATE_FILE" "$PENDING_FILE" "$PID_FILE" "$LOG_FILE" "$PF_TOKEN_FILE" "$RUN_DIR/lock.guard"; do
     [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || fail "运行文件不安全: $path"
   done
 }
@@ -374,10 +375,18 @@ stop_tether() {
   rm -f "$PID_FILE"
 }
 
+rndis_available() {
+  local devices
+  devices="$("$1" --list --lang zh 2>&1)" || return 1
+  [[ "$devices" =~ Bus[[:space:]]+[0-9]+[[:space:]]+Device[[:space:]]+[0-9]+: ]]
+}
+
 start_tether() {
   local bin="$INSTALL_DIR/tetherkit-cli" pid started attempt
   is_root_only "$bin" && is_root_only "$INSTALL_DIR/libusb-1.0.0.dylib" || return 1
   if ! pid="$(tether_pid)"; then
+    # 原生 USB 网卡断开时不启动安卓驱动，也不覆盖历史日志。
+    rndis_available "$bin" || return 1
     : > "$LOG_FILE" || return 1
     "$bin" --lang zh </dev/null >>"$LOG_FILE" 2>&1 9>&- &
     pid=$!
@@ -404,8 +413,14 @@ start_tether() {
 ensure_usb_ready() {
   local iface="$1" dhcp
   if [ -z "$iface" ]; then
-    start_tether || return 1
-    iface="$TETHER_IFACE"
+    # 设备枚举可能晚于系统的网络变化通知。再读取一次硬件端口。
+    local ports
+    ports="$(networksetup -listallhardwareports 2>/dev/null || true)"
+    iface="$(discover_native_usb_interface "$ports" "${WIFI_IF:-$WIFI_FALLBACK}" || true)"
+    if [ -z "$iface" ]; then
+      start_tether || return 1
+      iface="$TETHER_IFACE"
+    fi
   fi
   USB_IF="$iface"
   USB_IP="$(interface_ipv4 "$iface")"
@@ -451,7 +466,7 @@ default_route() {
 # 仅删除带有 proto2 标记且各字段均匹配的路由。
 route_inventory() {
   awk '
-    $3 ~ /2/ {
+    $3 ~ /2/ && $3 ~ /S/ {
       scope=($3 ~ /I/ ? "scoped" : "global")
       if ($3 ~ /H/) {
         print "host|" $1 "|" $2 "|" $4 "|" scope
@@ -471,6 +486,39 @@ owned_route() {
   local record="$1|$2|$3|$4|$5" inventory
   inventory="$(route_inventory "$6")"
   [[ $'\n'$inventory$'\n' == *$'\n'"$record"$'\n'* ]]
+}
+
+# macOS 可能在拔出网卡后把全局静态路由改挂到另一网卡。
+# 仅接受助手已记录的类型、目标、网关、作用域和静态 proto2 标记。
+# scoped 路由按网卡区分，绝不跨接口匹配。
+recorded_interface() {
+  local kind="$1" target="$2" gateway="$3" iface="$4" scope="$5" table="$6"
+  local matched
+  matched="$(route_inventory "$table" | awk -F'|' -v k="$kind" -v t="$target" -v g="$gateway" -v i="$iface" -v s="$scope" '
+    $1==k && $2==t && $3==g && $5==s && ($4==i || s=="global") { found=$4; n++ }
+    END { if (n==1) print found }
+  ')" || return 1
+  is_interface "$matched" || return 1
+  printf '%s\n' "$matched"
+}
+
+# 上一次进程在提交状态前被中断时，只清理该进程成功添加的记录。
+recover_pending_routes() {
+  [ -f "$PENDING_FILE" ] || return 0
+  local kind target gateway iface scope table actual record
+  while IFS='|' read -r kind target gateway iface scope; do
+    [[ "$kind" = host || "$kind" = net ]] && [[ "$scope" = global || "$scope" = scoped ]] &&
+      is_ipv4 "$gateway" && is_interface "$iface" || fail "未完成的路由记录无效"
+    # 状态已原子提交、但进程还未来得及删除日志时，交给正常的停止或刷新流程。
+    record="route=$kind|$target|$gateway|$iface|$scope"
+    if [[ $'\n'${PREVIOUS_STATE:-}$'\n' == *$'\n'"$record"$'\n'* ]]; then continue; fi
+    table="$(routing_table)" || fail "无法读取路由"
+    if actual="$(recorded_interface "$kind" "$target" "$gateway" "$iface" "$scope" "$table")"; then
+      route_command delete "$kind" "$target" "$gateway" "$actual" "$scope" ||
+        fail "无法清理上次中断的路由 $target"
+    fi
+  done < "$PENDING_FILE"
+  rm -f "$PENDING_FILE"
 }
 
 routes_intact() {
@@ -525,6 +573,7 @@ add_destination() {
     route_command add "$kind" "$target" "$gateway" "$iface" "$scope" ||
       fail "无法添加路由 $target ($iface, $scope)"
     ADDED_ROUTES+=("$record")
+    printf '%s\n' "$record" >> "$PENDING_FILE" || fail "无法记录新增路由"
     table="$(routing_table)"
     owned_route "$kind" "$target" "$gateway" "$iface" "$scope" "$table" ||
       fail "无法确认路由 $target 绑定到 $iface ($scope)"
@@ -532,12 +581,14 @@ add_destination() {
 }
 
 remove_previous_routes() {
-  local snapshot="$1" kind target gateway iface scope table
+  local snapshot="$1" kind target gateway iface scope table actual
   table="$(routing_table)"
   while IFS='|' read -r kind target gateway iface scope; do
-    if owned_route "$kind" "$target" "$gateway" "$iface" "$scope" "$table"; then
-      route_command delete "$kind" "$target" "$gateway" "$iface" "$scope" ||
-        fail "无法移除路由 $target ($iface, $scope)"
+    if actual="$(recorded_interface "$kind" "$target" "$gateway" "$iface" "$scope" "$table")"; then
+      route_command delete "$kind" "$target" "$gateway" "$actual" "$scope" ||
+        fail "无法移除路由 $target ($actual, $scope)"
+      # 已漂移的路由失效，回滚时也不应重新添加。
+      [ "$actual" = "$iface" ] || continue
       REMOVED_ROUTES+=("$kind|$target|$gateway|$iface|$scope")
     fi
   done < <(sed -n 's/^route=//p' <<< "$snapshot")
@@ -575,12 +626,12 @@ apply_default() {
 }
 
 rollback_routes() {
-  local record kind target gateway iface scope table current failed=0
+  local record kind target gateway iface scope table current actual failed=0
   table="$(routing_table)" || return 1
   for record in ${ADDED_ROUTES[@]+"${ADDED_ROUTES[@]}"}; do
     IFS='|' read -r kind target gateway iface scope <<< "$record"
-    if owned_route "$kind" "$target" "$gateway" "$iface" "$scope" "$table"; then
-      route_command delete "$kind" "$target" "$gateway" "$iface" "$scope" || failed=1
+    if actual="$(recorded_interface "$kind" "$target" "$gateway" "$iface" "$scope" "$table")"; then
+      route_command delete "$kind" "$target" "$gateway" "$actual" "$scope" || failed=1
     fi
   done
   if (( DEFAULT_CHANGED )); then
@@ -618,7 +669,11 @@ finish_command() {
       pf_restore_previous "$PREVIOUS_STATE" || pf_clear
     fi
     if (( ROUTES_TOUCHED )); then
-      rollback_routes || echo "无法完整回滚路由，请查看当前路由表" >&2
+      if rollback_routes; then
+        rm -f "$PENDING_FILE"
+      else
+        echo "无法完整回滚路由，已保留待恢复记录" >&2
+      fi
     fi
     if (( STARTED_TETHER )); then stop_tether; fi
   fi
@@ -963,6 +1018,7 @@ cmd_apply() {
   trap '' INT TERM HUP
   mv -f "$RUN_DIR/lock/state" "$STATE_FILE"
   COMMITTED=1
+  rm -f "$PENDING_FILE"
   if [[ "$primary" != usb && "$proxy" != usb ]] || [ "$USB_IF" != "$TETHER_IFACE" ]; then
     stop_tether || echo "无法停止 NetFork 手机驱动" >&2
   fi
@@ -1044,7 +1100,10 @@ cmd_status() {
           "$node" != "$expected_node" ||
           "$(state_value unresolved_domains "$snapshot")" != 0 ]]; then health=warning; fi
     if (( PROXY_DNS_PORT > 0 && ! dns_ready )); then health=warning; fi
-    if ! routes_intact "$snapshot" "$(route_inventory "$table")"; then health=warning; fi
+    if ! routes_intact "$snapshot" "$(route_inventory "$table")"; then
+      health=warning
+      printf 'routes_missing=1\n'
+    fi
     wifi_ip="$(interface_ipv4 "$wifi")"
     if [[ "$(state_value primary_port "$snapshot")" = wifi ||
           "$(state_value proxy_port "$snapshot")" = wifi ]] &&
@@ -1089,6 +1148,9 @@ main() {
   acquire_lock
   previous="$(read_state)"
   PREVIOUS_STATE="$previous"
+  case "$action" in
+    start|reroute|stop) recover_pending_routes ;;
+  esac
   case "$action" in
     start)
       session="$(uuidgen)" || fail "无法生成会话 ID"
